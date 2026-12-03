@@ -36,7 +36,6 @@ const defaultDashboardProps = {
   height: "100%",
   width: "100%",
   autoOpen: null,
-  autoOpenFileEditor: false,
 };
 
 const normalizeFileName = (name) =>
@@ -238,8 +237,8 @@ export const UppyUploaderComponent = ({
 
   useEffect(() => {
     return () => {
-      // https://uppy.io/blog/2017/05/0.16/#dom-element-in-target-option-uppyclose-for-tearing-down-an-uppy-instance
-      uppy.close();
+      // https://uppy.io/docs/uppy/#destroy
+      uppy.destroy();
     };
   }, [uppy]);
 
