@@ -6,27 +6,26 @@
 
 // NOTE: If WASM undesirable, we can use library like Crypto-JS
 import { md5 } from "hash-wasm";
-import AwsS3Multipart from "@uppy/aws-s3-multipart";
+import AwsS3 from "@uppy/aws-s3";
 import { fetcher } from "@uppy/utils/lib/fetcher";
 import { humanReadableBytes } from "react-invenio-forms";
 
 import { FileSizeError, InvalidPartNumberError, SignedUrlExpiredError } from "./error";
 
 const defaultOptions = {
-  // NOTE: null here means “include all”, [] means include none.
-  // This is inconsistent with @uppy/aws-s3 and @uppy/transloadit
-  allowedMetaFields: null,
+  // NOTE: true here means “include all”, [] means include none.
+  allowedMetaFields: true,
   limit: 3,
   getTemporarySecurityCredentials: false,
   getUploadParameters: null,
   shouldUseMultipart: null,
   uploadPartBytes: null,
   retryDelays: [0, 1000, 3000, 5000],
-  companionHeaders: {},
+  headers: {},
   checkPartIntegrity: false,
 };
 
-export class RDMUppyUploaderPlugin extends AwsS3Multipart {
+export class RDMUppyUploaderPlugin extends AwsS3 {
   #maxMultipartParts = 10_000;
 
   constructor(uppy, opts) {
@@ -45,7 +44,7 @@ export class RDMUppyUploaderPlugin extends AwsS3Multipart {
 
     this.i18nInit();
     super.setOptions({
-      // Here we override default implementation in AwsS3Multipart
+      // Here we override default implementation in AwsS3
       getChunkSize: this.getChunkSize.bind(this),
       shouldUseMultipart: this.shouldUseMultipart.bind(this),
       uploadPartBytes: this.uploadPartBytes.bind(this),
@@ -53,7 +52,7 @@ export class RDMUppyUploaderPlugin extends AwsS3Multipart {
   }
 
   install() {
-    AwsS3Multipart.prototype.install.apply(this);
+    AwsS3.prototype.install.apply(this);
     this.uppy.on("upload-success", this.#completeSinglePartUpload);
     this.uppy.on("upload-success", this.#removeFileOnSuccess);
     this.uppy.on("upload-progress", this.#onUploadProgress);
@@ -66,7 +65,7 @@ export class RDMUppyUploaderPlugin extends AwsS3Multipart {
   }
 
   uninstall() {
-    AwsS3Multipart.prototype.uninstall.apply(this);
+    AwsS3.prototype.uninstall.apply(this);
     this.uppy.off("upload-success", this.#completeSinglePartUpload);
     this.uppy.off("upload-success", this.#removeFileOnSuccess);
     this.uppy.off("upload-progress", this.#onUploadProgress);
