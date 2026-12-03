@@ -7,7 +7,7 @@
 // NOTE: If WASM undesirable, we can use library like Crypto-JS
 import { md5 } from "hash-wasm";
 import AwsS3 from "@uppy/aws-s3";
-import { fetcher } from "@uppy/utils/lib/fetcher";
+import { fetcher } from "@uppy/utils";
 import { humanReadableBytes } from "react-invenio-forms";
 
 import { FileSizeError, InvalidPartNumberError, SignedUrlExpiredError } from "./error";
