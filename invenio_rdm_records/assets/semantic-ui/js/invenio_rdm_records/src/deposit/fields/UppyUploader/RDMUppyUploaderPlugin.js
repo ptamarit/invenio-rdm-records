@@ -1,39 +1,54 @@
 /*
- * SPDX-FileCopyrightText: 2020-2025 CERN.
+ * SPDX-FileCopyrightText: 2020-2026 CERN.
  * SPDX-FileCopyrightText: 2025 CESNET.
  * SPDX-License-Identifier: MIT
  */
 
 // NOTE: If WASM undesirable, we can use library like Crypto-JS
 import { md5 } from "hash-wasm";
-import AwsS3 from "@uppy/aws-s3";
-import { fetcher } from "@uppy/utils";
+import { BasePlugin, EventManager } from "@uppy/core";
+import {
+  fetcher,
+  filterFilesToEmitUploadStarted,
+  filterFilesToUpload,
+  TaskQueue,
+} from "@uppy/core/utils";
 import { humanReadableBytes } from "react-invenio-forms";
 
 import { FileSizeError, InvalidPartNumberError, SignedUrlExpiredError } from "./error";
 
 const defaultOptions = {
-  // NOTE: true here means “include all”, [] means include none.
-  allowedMetaFields: true,
   limit: 3,
-  getTemporarySecurityCredentials: false,
-  getUploadParameters: null,
-  shouldUseMultipart: null,
-  uploadPartBytes: null,
   retryDelays: [0, 1000, 3000, 5000],
-  headers: {},
   checkPartIntegrity: false,
 };
 
-export class RDMUppyUploaderPlugin extends AwsS3 {
+const defaultLocale = {
+  strings: {
+    invalidPartNumber: "Invalid part number %{partNumber} for %{file}",
+    signedUrlExpired: "The signed URL of part %{partNumber} of %{file} has expired",
+    uploadStalled:
+      "Upload has not made any progress for %{seconds} seconds. You may want to retry it.",
+  },
+};
+
+/**
+ * Uppy uploader for the InvenioRDM files API.
+ *
+ * The backend creates and completes multipart uploads itself, and hands out
+ * pre-signed URLs for the parts. The plugin therefore drives the upload steps
+ * (initialize, send the content, finalize) on its own instead of building on
+ * `@uppy/aws-s3`, which talks to the S3 API directly.
+ */
+export class RDMUppyUploaderPlugin extends BasePlugin {
   #maxMultipartParts = 10_000;
+  // Limits how many files are uploaded at the same time.
+  #fileQueue;
+  // Limits how many content requests are sent at the same time, across all files.
+  #requestQueue;
 
   constructor(uppy, opts) {
-    super(uppy, {
-      ...defaultOptions,
-      fieldName: opts.bundle ? "files[]" : "file",
-      ...opts,
-    });
+    super(uppy, { ...defaultOptions, ...opts });
     this.type = "uploader";
     this.draftRecord = this.opts.draftRecord;
     this.id = this.opts.id || "RDMUppyUploaderPlugin";
@@ -41,37 +56,177 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
     this.shouldUseMultipart = this.opts.shouldUseMultipart || this.shouldUseMultipart;
     this.isTransferSupported = this.opts.isTransferSupported;
     this.transferType = this.opts.transferType;
+    this.#fileQueue = new TaskQueue({ concurrency: this.opts.limit });
+    this.#requestQueue = new TaskQueue({ concurrency: this.opts.limit });
 
+    this.defaultLocale = defaultLocale;
     this.i18nInit();
-    super.setOptions({
-      // Here we override default implementation in AwsS3
-      getChunkSize: this.getChunkSize.bind(this),
-      shouldUseMultipart: this.shouldUseMultipart.bind(this),
-      uploadPartBytes: this.uploadPartBytes.bind(this),
-    });
   }
 
   install() {
-    AwsS3.prototype.install.apply(this);
-    this.uppy.on("upload-success", this.#completeSinglePartUpload);
+    // Resumable uploads are currently unsupported, as they require
+    // a missing API implementation to list the uploaded parts.
+    const { capabilities } = this.uppy.getState();
+    this.uppy.setState({
+      capabilities: {
+        ...capabilities,
+        resumableUploads: false,
+      },
+    });
+    this.uppy.addUploader(this.#upload);
     this.uppy.on("upload-success", this.#removeFileOnSuccess);
     this.uppy.on("upload-progress", this.#onUploadProgress);
     this.uppy.on("file-removed", this.#onFileRemoved);
     this.uppy.addPreProcessor(this.#saveDraftBeforeUpload);
-    // Disable resumable uploads Uppy capability.
-    // Currently unsupported, as it requires missing API
-    // implementation for the `listParts` method.
-    this.uppy.addPreProcessor(this.#disableResumableUploadsCapability);
   }
 
   uninstall() {
-    AwsS3.prototype.uninstall.apply(this);
-    this.uppy.off("upload-success", this.#completeSinglePartUpload);
+    this.uppy.removeUploader(this.#upload);
     this.uppy.off("upload-success", this.#removeFileOnSuccess);
     this.uppy.off("upload-progress", this.#onUploadProgress);
     this.uppy.off("file-removed", this.#onFileRemoved);
     this.uppy.removePreProcessor(this.#saveDraftBeforeUpload);
-    this.uppy.removePreProcessor(this.#disableResumableUploadsCapability);
+  }
+
+  #upload = async (fileIDs) => {
+    if (fileIDs.length === 0) return;
+
+    const files = filterFilesToUpload(this.uppy.getFilesByIds(fileIDs));
+    this.uppy.emit("upload-start", filterFilesToEmitUploadStarted(files));
+
+    await Promise.allSettled(
+      files.map((file) => this.#fileQueue.add(() => this.#uploadFile(file.id)))
+    );
+  };
+
+  async #uploadFile(fileID) {
+    if (!this.uppy.getFile(fileID)) {
+      // The file was removed while it was waiting for its turn.
+      return;
+    }
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    const events = new EventManager(this.uppy);
+    let isCancelled = false;
+    const cancel = () => {
+      isCancelled = true;
+      controller.abort();
+    };
+    events.onFileRemove(fileID, cancel);
+    events.onCancelAll(fileID, cancel);
+
+    try {
+      const file = this.uppy.getFile(fileID);
+      if (this.shouldUseMultipart(file)) {
+        await this.#uploadMultipart(file, signal);
+      } else {
+        await this.#uploadSinglePart(file, signal);
+      }
+      signal.throwIfAborted();
+
+      const location = await this.completeUpload(this.uppy.getFile(fileID));
+      signal.throwIfAborted();
+
+      this.uppy.emit("upload-success", this.uppy.getFile(fileID), {
+        status: 200,
+        body: { location },
+        uploadURL: location,
+      });
+    } catch (error) {
+      // Stop the requests of this file that are still queued or in progress.
+      controller.abort();
+      if (!isCancelled) {
+        this.uppy.log(error);
+        this.uppy.emit("upload-error", this.uppy.getFile(fileID), error);
+      }
+    } finally {
+      events.remove();
+    }
+  }
+
+  async #uploadSinglePart(file, signal) {
+    const { url, method, headers } = await this.getUploadParameters(file);
+    signal.throwIfAborted();
+
+    const reportProgress = this.#createProgressReporter(file, 1);
+    await this.#requestQueue.add(() => {
+      signal.throwIfAborted();
+      return this.uploadPartBytes({
+        signature: { url, headers, method },
+        body: file.data,
+        onProgress: (event) => reportProgress(0, event?.loaded),
+        onComplete: () => reportProgress(0, file.data.size),
+        signal,
+      });
+    });
+  }
+
+  async #uploadMultipart(file, signal) {
+    const { chunkSize, parts } = await this.createMultipartUpload(file);
+    signal.throwIfAborted();
+
+    const reportProgress = this.#createProgressReporter(file, parts);
+    const uploadPart = (index) =>
+      this.#requestQueue.add(() => {
+        // The chunk is only sliced once its turn has come, to limit memory usage.
+        const body = file.data.slice(index * chunkSize, (index + 1) * chunkSize);
+        return this.#uploadPart(file, index + 1, {
+          body,
+          onProgress: (event) => reportProgress(index, event?.loaded),
+          onComplete: () => reportProgress(index, body.size),
+          signal,
+        });
+      });
+
+    await Promise.all(Array.from({ length: parts }, (_, index) => uploadPart(index)));
+  }
+
+  async #uploadPart(file, partNumber, { body, onProgress, onComplete, signal }) {
+    const retryDelays = this.opts.retryDelays.values();
+
+    for (;;) {
+      signal.throwIfAborted();
+
+      let signature;
+      try {
+        signature = await this.signPart(this.uppy.getFile(file.id), {
+          partNumber,
+          signal,
+        });
+      } catch (error) {
+        const retryDelay = retryDelays.next();
+        if (!(error instanceof SignedUrlExpiredError) || retryDelay.done) {
+          throw error;
+        }
+        // The signed URLs were refreshed, the part can be signed again.
+        await new Promise((resolve) => setTimeout(resolve, retryDelay.value));
+        continue;
+      }
+
+      return this.uploadPartBytes({ signature, body, onProgress, onComplete, signal });
+    }
+  }
+
+  /**
+   * Creates a function reporting the bytes uploaded so far for one part of a file,
+   * which updates the overall upload progress of that file.
+   */
+  #createProgressReporter(file, parts) {
+    const bytesUploaded = new Array(parts).fill(0);
+
+    return (index, bytes) => {
+      const currentFile = this.uppy.getFile(file.id);
+      if (!currentFile || !Number.isFinite(bytes)) {
+        return;
+      }
+      bytesUploaded[index] = bytes;
+      this.uppy.emit("upload-progress", currentFile, {
+        uploadStarted: currentFile.progress.uploadStarted ?? Date.now(),
+        bytesUploaded: bytesUploaded.reduce((total, uploaded) => total + uploaded, 0),
+        bytesTotal: file.size,
+      });
+    };
   }
 
   async uploadPartBytes({ signature, body, onProgress, onComplete, signal }) {
@@ -130,51 +285,21 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
     this.draftRecord = await this.opts.saveAndFetchDraft(this.draftRecord);
   };
 
-  #completeSinglePartUpload = (file, response) => {
-    const { uploadURL } = response;
-    if (!uploadURL) {
-      // Ignore cases when uploadURL missing - not a single-part upload
-      return;
-    }
-    return this.completeMultipartUpload(file);
-  };
-
-  #disableResumableUploadsCapability = () => {
-    const { capabilities } = this.uppy.getState();
-    this.uppy.setState({
-      capabilities: {
-        ...capabilities,
-        resumableUploads: false,
+  /**
+   * Re-fetches the links of a file from the backend, which re-generates its signed part URLs.
+   */
+  async #fetchFileLinks(file, signal) {
+    const response = await fetcher(file.meta.links.self, {
+      signal,
+      shouldRetry: this.opts.shouldRetry,
+      onTimeout: (timeout) => {
+        const seconds = Math.ceil(timeout / 1000);
+        const error = new Error(this.i18n("uploadStalled", { seconds }));
+        this.uppy.emit("upload-stalled", error, [file]);
       },
     });
-  };
-
-  #getFetcher = (file) => {
-    return async (url, options) => {
-      try {
-        const res = await fetcher(url, {
-          ...options,
-          shouldRetry: this.opts.shouldRetry,
-          onTimeout: (timeout) => {
-            const seconds = Math.ceil(timeout / 1000);
-            const error = new Error(this.i18n("uploadStalled", { seconds }));
-            this.uppy.emit("upload-stalled", error, [file]);
-          },
-        });
-
-        const body = JSON.parse(res.responseText);
-        return body;
-      } catch (error) {
-        if (error.name === "AbortError") {
-          return undefined;
-        }
-        const request = error.request;
-        this.uppy.emit("upload-error", this.uppy.getFile(file.id), error, request);
-
-        throw error;
-      }
-    };
-  };
+    return JSON.parse(response.responseText).links;
+  }
 
   async #getPartDigest(blob) {
     const arrayBuffer = await blob.arrayBuffer();
@@ -189,7 +314,7 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
   }
 
   /**
-   * A boolean, or a function that returns a boolean which is called for each file that is uploaded with the corresponding UppyFile instance as argument.
+   * A function that returns a boolean which is called for each file that is uploaded with the corresponding UppyFile instance as argument.
    *
    * By default, all files with a file.size ≤ getChunkSize will be uploaded in a single chunk, all files larger than that as multipart.
    * @param {*} file the file object from Uppy’s state. The most relevant keys are file.name and file.type
@@ -207,15 +332,12 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
    * A function used for single-part upload initialization.
    *
    * @param {*} file UppyFile the file that will be uploaded
-   * @param options object
-   * @param signal AbortSignal
    * @returns object | Promise<object>
-   *   - **method**: string, the HTTP method to be used for the upload. This should be one of either PUT or POST, depending on the type of upload used.
-   *   - **url**: string, the URL to which the upload request will be sent. When using a presigned PUT upload, this should be the URL to the S3 object with signing parameters included in the query string. When using a POST upload with a policy document, this should be the root URL of the bucket.
-   *   - **fields**: object, an object with form fields to send along with the upload request. For presigned PUT uploads (which are default), this should be left empty.
-   *   - **headers**: object, an object with request headers to send along with the upload request. When using a presigned PUT upload, it’s a good idea to provide headers['content-type']. That will make sure that the request uses the same content-type that was used to generate the signature. Without it, the browser may decide on a different content-type instead, causing S3 to reject the upload.
+   *   - **method**: string, the HTTP method to be used for the upload.
+   *   - **url**: string, the URL to which the upload request will be sent.
+   *   - **headers**: object, an object with request headers to send along with the upload request.
    */
-  async getUploadParameters(file, options, signal) {
+  async getUploadParameters(file) {
     file.transferOptions = {
       fileSize: file.size,
       type: this.transferType.LOCAL,
@@ -234,7 +356,6 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
         },
         url: response.links.content,
         method: "PUT",
-        signal,
       };
     } catch (error) {
       this.uppy.info(error.message, "error");
@@ -301,7 +422,7 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
     throw new FileSizeError(
       this.i18n("exceedsSize", {
         size: humanReadableBytes(maxAllowedPartSize * maxParts),
-        file: file.name ?? this.getI18n()("unnamed"),
+        file: file.name ?? this.i18n("unnamed"),
       }),
       { file }
     );
@@ -311,15 +432,16 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
    * A function used for multipart upload initialization.
    * @param {*} file the file object from Uppy’s state. The most relevant keys are file.name and file.type
    * @returns a Promise for an object with keys:
-   *   - **uploadId**: The UploadID returned by S3.
-   *   - **key**: The object key for the file. This needs to be returned to allow it to be different from the file.name.
+   *   - **chunkSize**: The byte size of the parts the file is split into.
+   *   - **parts**: The number of parts the file is split into.
    */
   async createMultipartUpload(file) {
     const chunkSize = this.getChunkSize(file);
+    const parts = Math.ceil(file.size / chunkSize);
 
     file.transferOptions = {
       fileSize: file.size,
-      parts: Math.ceil(file.size / chunkSize),
+      parts,
       part_size: chunkSize,
       type: this.transferType.MULTIPART,
       cancelFn: () => this.uppy.removeFile(file.id),
@@ -331,17 +453,14 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
       file_id: response.file_id,
       links: response.links,
     });
-    return { uploadId: file.file_id, key: response.key };
+    return { chunkSize, parts };
   }
 
   /**
    * A function to obtain a signed upload URL for the given part number.
    * @param {*} file the file object from Uppy’s state. The most relevant keys are file.name and file.type
    * @param {*} partData an object with the keys:
-   *   - **uploadId**: The UploadID of this Multipart upload.
-   *   - **key**: The object key in the S3 bucket.
    *   - **partNumber**: can’t be zero.
-   *   - **body**: The data that will be signed.
    *   - **signal**: An AbortSignal that may be used to abort an ongoing request.
    * @returns This function should return a object, or a promise that resolves to an object, with the following keys:
    *   - **url**: the pre-signed URL, as a string.
@@ -356,7 +475,7 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
       throw new InvalidPartNumberError(
         this.i18n("invalidPartNumber", {
           partNumber: partNumber,
-          file: file.name ?? this.getI18n()("unnamed"),
+          file: file.name ?? this.i18n("unnamed"),
         }),
         { file, partNumber }
       );
@@ -367,20 +486,15 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
     const expiryDate = new Date(expiration);
     const now = new Date();
     if (now > expiryDate) {
-      const fetch = this.#getFetcher(file, { signal });
       // Re-fetching file metadata will re-generate signed part URLs
-      const response = await fetch(file.meta.links.self);
+      const links = await this.#fetchFileLinks(file, signal);
+      this.uppy.setFileMeta(file.id, { links });
 
-      file.meta.links = response.links;
-      this.uppy.setFileMeta(file.id, {
-        links: response.links,
-      });
-
-      // Throw an error to let Uppy retry with fresh state
+      // Throw an error to let the part be signed again with fresh state
       throw new SignedUrlExpiredError(
         this.i18n("signedUrlExpired", {
           partNumber: partNumber,
-          file: file.name ?? this.getI18n()("unnamed"),
+          file: file.name ?? this.i18n("unnamed"),
         }),
         { file, partNumber }
       );
@@ -390,28 +504,14 @@ export class RDMUppyUploaderPlugin extends AwsS3 {
   }
 
   /**
-   * A function that calls the S3 Multipart API to complete a Multipart upload, combining all parts into a single object in the S3 bucket.
+   * A function that finalizes the upload of a file, once all its content was sent.
    * @param {*} file the file object from Uppy’s state. The most relevant keys are file.name and file.type
-   * @param {*}  params an object with keys:
-   *   - **uploadId**: The UploadID of this Multipart upload.
-   *   - **key**: The object key of this Multipart upload.
-   *   - **parts**: S3-style list of parts, an array of objects with ETag and PartNumber properties. This can be passed straight to S3’s Multipart API.
-   * @returns a Promise for an object with properties:
-   *  - **location**: (Optional) A publicly accessible URL to the object in the S3 bucket.
-   *  - The default implementation calls out to Companion’s S3 signing endpoints.
+   * @returns a Promise for the URL of the uploaded file content.
    */
-  async completeMultipartUpload(file) {
+  async completeUpload(file) {
     const response = await this.opts.finalizeUpload(file);
     return response.links.content;
   }
-
-  /**
-   * A function that calls the S3 Multipart API to abort a Multipart upload,
-   * and removes all parts that have been uploaded so far.
-   *
-   * Disabled/Noop as upload abortion is handled by the `#onFileRemoved` event handler for all upload flows.
-   */
-  async abortMultipartUpload(file) {}
 }
 
 export default RDMUppyUploaderPlugin;
