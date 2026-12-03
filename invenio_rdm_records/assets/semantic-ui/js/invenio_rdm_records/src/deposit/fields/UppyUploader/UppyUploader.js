@@ -7,7 +7,7 @@
 
 import { useMemo, useCallback, useEffect, useState } from "react";
 import Uppy from "@uppy/core";
-import { Dashboard } from "@uppy/react";
+import Dashboard from "@uppy/react/dashboard";
 import ImageEditor from "@uppy/image-editor";
 import { useFormikContext } from "formik";
 import _get from "lodash/get";
