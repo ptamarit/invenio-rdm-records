@@ -60,11 +60,11 @@ theme = WebpackThemeBundle(
                 "query-string": "^7.0.0",
                 "semantic-ui-css": "^2.5.0",
                 "semantic-ui-react": "^3.0.0-beta.2",
-                "@visx/group": "^3.12.0",
-                "@visx/responsive": "^3.12.0",
-                "@visx/scale": "^3.12.0",
-                "@visx/shape": "^3.12.0",
-                "@visx/text": "^3.12.0",
+                "@visx/group": "^4.0.0",
+                "@visx/responsive": "^4.0.0",
+                "@visx/scale": "^4.0.0",
+                "@visx/shape": "^4.0.0",
+                "@visx/text": "^4.0.0",
             },
             aliases={
                 # Define Semantic-UI theme configuration needed by
