@@ -6,8 +6,8 @@
 
 import _cloneDeep from "lodash/cloneDeep";
 import _get from "lodash/get";
-import { applyMiddleware, compose, createStore } from "redux";
-import thunk from "redux-thunk";
+import { applyMiddleware, compose, legacy_createStore as createStore } from "redux";
+import { withExtraArgument } from "redux-thunk";
 import rootReducer from "./state/reducers";
 import { computeDepositState } from "./state/reducers/deposit";
 import { UploadState } from "./state/reducers/files";
@@ -66,6 +66,6 @@ export function configureStore(appConfig) {
   return createStore(
     rootReducer,
     preloadedState,
-    composeEnhancers(applyMiddleware(thunk.withExtraArgument({ config, ...extra })))
+    composeEnhancers(applyMiddleware(withExtraArgument({ config, ...extra })))
   );
 }
