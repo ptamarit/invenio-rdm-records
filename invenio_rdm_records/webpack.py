@@ -55,7 +55,7 @@ theme = WebpackThemeBundle(
                 "lodash": "^4.17.0",
                 "query-string": "^7.0.0",
                 "semantic-ui-css": "^2.5.0",
-                "semantic-ui-react": "^3.0.0-beta.2",
+                "semantic-ui-react": "npm:react-fomantic-ui@^3.0.0",
                 "@visx/group": "^4.0.0",
                 "@visx/responsive": "^4.0.0",
                 "@visx/scale": "^4.0.0",
